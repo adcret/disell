@@ -88,3 +88,25 @@ def test_min_grain_size_parked_regions_absorbable():
     # the large region is labelled, the small one parked at 0
     assert (seg[0, :, :6] > 0).all()
     assert (seg[0, :, 9:] == 0).all()
+
+
+def test_footprint_support_counts_the_centre_and_visited_neighbours():
+    from disell import flood_fill_random_seeds_3d
+
+    # At the second voxel only the seed and centre pass. With the centre
+    # enabled 2/3 suffice, whereas without it 1/2 is below the tolerance.
+    field = np.array([0, 0, 1], dtype=np.float32).reshape(1, 1, 3, 1)
+    for centre, expected in [(True, [1, 1, 0]), (False, [1, 0, 0])]:
+        result = flood_fill_random_seeds_3d(
+            field,
+            np.array([[[True, centre, True]]]),
+            local_threshold=0.1,
+            footprint_tolerance=0.6,
+            mask=np.ones(field.shape[:-1], dtype=np.uint8),
+            max_iterations=1,
+            min_grain_size=1,
+            fill_remaining=False,
+            stagnation_tolerance=0,
+            seed_points=np.array([[0, 0, 0]]),
+        )
+        np.testing.assert_array_equal(result["segmentation"].ravel(), expected)

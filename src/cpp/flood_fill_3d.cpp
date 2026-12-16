@@ -380,7 +380,15 @@ py::dict flood_fill_random_seeds_3d(
     out["means"] = means_arr;
     out["sizes"] = sizes_arr;
     out["iterations"] = iteration;
-    out["max_iterations_reached"] = (iteration >= max_iterations && !remaining.empty());
+    // In seeded-only growth, unlabelled voxels can remain for watershed
+    // even after every supplied seed has been consumed or claimed.
+    bool capped = iteration >= max_iterations && !remaining.empty();
+    if (capped && had_user_seeds && !fill_remaining) {
+        capped = std::any_of(user_seeds.begin(), user_seeds.end(), [&](size_t idx) {
+            return position_in_remaining[idx] != (size_t)-1;
+        });
+    }
+    out["max_iterations_reached"] = capped;
     out["remaining_voxels"] = (long long)remaining.size();
     out["user_seeds_supplied"] = (long long)(user_seeds_processed + user_seeds_skipped_claimed + user_seeds.size());
     out["user_seeds_processed"] = user_seeds_processed;

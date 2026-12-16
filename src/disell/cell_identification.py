@@ -63,42 +63,24 @@ def flood_fill_dfxm_two_stage(
     """
     Two-stage size-prioritized flood-fill segmentation for DFXM data.
 
-    When cell boundaries are weak or noisy, random seeding can lead to
-    non-unique segmentations. This function stabilizes the segmentation
-    by first detecting candidate seed regions and then performing flood fill on the the seeds ordered by cell size.
-
     Algorithm
     ---------
-    The segmentation proceeds in two stages:
-
     1. **Seed collection**
-    `flood_fill_collect_seeds` is executed to detect potential seed
-    regions that satisfy the local misorientation and footprint criteria.
-    Each candidate seed is associated with an initial region size.
+       Grow regions from random seeds on a private copy of the mask.
+       Remove every grown region from this copy. Retain the seed and
+       size only for regions meeting ``min_grain_size``.
 
-    2. **Seed sorting**
-    Seeds are sorted by their detected region size so that the largest
-    cells are seeded first by the C++ region-grow loop. (The Python
-    array is sorted ascending because the C++ loop consumes user seeds
-    LIFO via ``back()`` / ``pop_back()``.)
+    2. **Size-prioritized growth**
+       Start again on the original mask. Process the retained seeds in
+       descending order of initial size, skipping unavailable seeds.
+       Accepted regions leave the growth mask. Smaller regions leave
+       only the seed pool and can still be absorbed by later regions.
+       By default, growth ends when no supplied seed remains usable.
 
-    3. **Seeded flood fill**
-    `flood_fill_random_seeds_3d` is called with the sorted seed list.
-    Once the seed list is exhausted the loop stops, so only voxels
-    reachable from a provided seed are labeled.
-
-    Note: when ``random_seed`` is a non-negative integer it is passed to the
-    RNG of both stages and repeated runs give the same segmentation. With
-    ``random_seed=None`` the RNG is seeded from ``std::random_device`` and
-    the seed set varies across runs.
-
-    Dependence on the seeds: with ``footprint_tolerance=0`` and no
-    ``global_threshold`` each region is a connected component of the graph
-    joining neighbours closer than the local threshold, and the partition
-    does not depend on the seeds. With either criterion active, different
-    random seeds assign a small fraction of elements differently, provided
-    enough seeds are drawn; with too few seed attempts (``max_iterations``
-    reached) the number and size of the regions depend on ``max_iterations``.
+    With a symmetric footprint, exhaustive sampling, zero footprint
+    tolerance and no running-mean constraint, the retained regions are
+    connected components of the local similarity graph, up to label
+    numbering. Otherwise seed order can affect the partition.
 
     The wrapper supports both **2D and 3D datasets**:
 
@@ -134,14 +116,16 @@ def flood_fill_dfxm_two_stage(
         Maximum allowed local misorientation used when expanding a region.
 
     global_threshold : float or None, default=None
-        Maximum allowed RMS per-channel distance from the running mean of the
-        current region (same units as ``local_misorientation_threshold``). Caps
-        intra-region spread relative to the running mean of voxels already
-        accepted into the region. ``None`` (or any value ``<= 0``) disables the
-        check.
+        Test neighbours against the running mean before updating it with
+        the current element. The per-channel RMS distance must be strictly
+        below this threshold. This does not bound the final region spread.
+        ``None`` or a non-positive value disables the check.
 
     footprint_tolerance : float, default=1
-        Tolerance applied when comparing values within the footprint.
+        Minimum fraction of in-mask footprint elements passing the local
+        and optional running-mean tests at a non-seed element. Visited
+        neighbours and an active centre offset count towards the total.
+        They count towards the numerator only if they pass the tests.
 
     mask : ndarray, optional
         Binary mask restricting the segmentation region.
@@ -190,6 +174,11 @@ def flood_fill_dfxm_two_stage(
 
         sizes : ndarray
             Final region sizes.
+
+        diagnostics : dict
+            Check ``candidate_collection["max_iterations_reached"]`` for
+            incomplete sampling. In ``final_growth`` this flag indicates
+            that the cap prevented another eligible seed attempt.
 
     sizes_initial : ndarray
         Region sizes obtained during the seed collection stage.
@@ -393,11 +382,9 @@ def flood_fill_dfxm(
         Local misorientation threshold controlling region growth.
 
     global_threshold : float or None, default=None
-        Maximum allowed RMS per-channel distance from the running mean of the
-        current region (same units as ``local_threshold``). When the
-        property-map channels are orientation components, this caps intra-region
-        angular spread relative to the running mean of voxels already accepted
-        into the region. ``None`` (or any value ``<= 0``) disables the check.
+        Strict upper threshold on the per-channel RMS distance of a
+        neighbour from the running mean when tested. This does not bound
+        the final region spread. ``None`` or a non-positive value disables it.
 
     footprint_tolerance : float, default=0.9
         Tolerance when evaluating neighborhood similarity.
