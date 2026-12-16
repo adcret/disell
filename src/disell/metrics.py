@@ -4,7 +4,7 @@ All functions are label-invariant where relevant (they never compare raw label
 integers between two segmentations) and operate on (Z, Y, X) or (Y, X) label
 arrays with background = 0.
 
-Definitions follow the manuscript:
+Metric definitions
 
 - feature distance  rho(a, b) = sqrt( (1/C) * sum_c (a_c - b_c)^2 )
 - inner-cell spread sigma_k^2 = mean_{x in C_k} rho(f(x), mean_k)^2

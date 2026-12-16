@@ -50,10 +50,8 @@ def _build_synthetic_volume(rng: np.random.Generator):
         | gt = 3 | gt = 4 |
         +--------+--------+
 
-    Repeated identically along ``Z``. The mask zeros the outermost
-    voxel of every face; this is the same mitigation the
-    paper-figure scripts apply to dodge the C++ neighbour
-    out-of-bounds defect (AUDIT.md, B5).
+    Repeat the quadrants along ``Z`` and exclude the outermost layer
+    on each face so every in-mask voxel has a full 3x3x3 KAM kernel.
     """
     Z, Y, X = GRID_Z, GRID_Y, GRID_X
     field = np.zeros((Z, Y, X, 2), dtype=np.float32)
@@ -93,9 +91,8 @@ def _sample_seeds(mask: np.ndarray, n_seeds: int, rng: np.random.Generator):
     """Pick ``n_seeds`` seed coordinates uniformly at random inside ``mask``.
 
     Returns an ``(n, 3)`` int64 array of ``(z, y, x)`` indices, suitable
-    for the C++ ``seed_points`` argument. We pre-sample in numpy so the
-    test does not depend on the C++ ``std::random_device`` (the
-    extension is not seedable from Python).
+    for the C++ ``seed_points`` argument. The supplied generator fixes
+    the order of the test seeds.
     """
     Z, Y, X = mask.shape
     flat = np.flatnonzero(mask.ravel())
@@ -120,14 +117,8 @@ def _run_multiseed_flood_fill(
 ):
     """Deterministic Python wrapper around ``flood_fill_random_seeds_3d``.
 
-    Mitigations applied (mirrors the paper-figure scripts):
-
-    * pad property map and mask by the footprint half-extent so the
-      C++ neighbour reads stay in-bounds;
-    * pre-sample seeds with ``numpy.random.default_rng(random_seed)``
-      and pass them as ``seed_points`` so the C++ random draw is
-      bypassed;
-    * pass a *copy* of the mask, since the C++ mutates it in place.
+    Sample explicit seeds in padded coordinates and crop the result
+    back to the original grid. The C++ routine consumes a mask copy.
     """
     half = tuple(s // 2 for s in footprint.shape)
     pad = ((half[0],) * 2, (half[1],) * 2, (half[2],) * 2)
@@ -149,7 +140,7 @@ def _run_multiseed_flood_fill(
         mask_p.copy(),
         int(max_seed_attempts),
         int(min_grain_size),
-        False,  # recycle_small_grains
+        False,  # fill_remaining
         int(stagnation_tolerance),
         seeds_p,
     )
@@ -210,9 +201,7 @@ def test_pipeline_recovers_four_quadrants():
     field, mask, gt = _build_synthetic_volume(rng)
 
     kam = disell.kam(field, ndim=3, size=3).astype(np.float32)
-    # KAM is 0 in the kernel-radius border (AUDIT.md B13). Replace by
-    # a large value inside the test mask so the watershed prefers cell
-    # interiors. Outside the mask the value is irrelevant.
+    # Give non-finite elevations a value above all in-mask KAM values.
     finite_kam = kam[np.isfinite(kam) & mask]
     assert finite_kam.size > 0
     kam_for_watershed = np.where(
