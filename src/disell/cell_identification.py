@@ -11,51 +11,76 @@ It contains the following functions:
 
 """
 
+import warnings
+
 import numpy as np
 import multiprocessing
 from skimage.morphology import ball, disk, binary_erosion, binary_dilation, skeletonize
 from skimage.measure import label, regionprops
-from cell_statistics import cell_stats_orientation_based
+from .cell_statistics import cell_stats_orientation_based
 
 from . import _flood_fill as flood_fill
+
+
+def _resolve_max_iterations(max_iterations, mask_3d):
+    """Seed-attempt cap passed to the C++ routines.
+
+    ``None`` means "run until the seed pool is empty". Every attempt removes
+    at least one element from the pool, so the number of valid elements is an
+    upper bound on the number of attempts needed.
+    """
+    if max_iterations is None:
+        return int(np.count_nonzero(mask_3d)) + 1
+    return int(max_iterations)
+
+
+def _warn_if_seed_pool_not_exhausted(info, max_iterations):
+    if info.get("max_iterations_reached", False):
+        warnings.warn(
+            f"Flood fill stopped after max_iterations={max_iterations} seed attempts "
+            f"with {int(info.get('remaining_voxels', 0))} elements never offered as "
+            "part of a candidate region. The segmentation then depends on "
+            "max_iterations and on the random seed; use max_iterations=None to run "
+            "until the seed pool is empty.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def flood_fill_dfxm_two_stage(
     property_map,
     footprint=None,
     local_misorientation_threshold=None,
+    global_threshold=None,
     footprint_tolerance=1,
     mask=None,
-    max_iterations=250,
+    max_iterations=None,
     min_grain_size=50,
     recycle_small_grains=False,
-    stagnation_tolerance=200
+    stagnation_tolerance=None,
+    random_seed=None,
 ):
     """
-    Two-stage deterministic flood-fill segmentation for DFXM data.
-
-    When cell boundaries are weak or noisy, random seeding can lead to
-    non-unique segmentations. This function stabilizes the segmentation
-    by first detecting candidate seed regions and then performing flood fill on the the seeds ordered by cell size.
+    Two-stage size-prioritized flood-fill segmentation for DFXM data.
 
     Algorithm
     ---------
-    The segmentation proceeds in two stages:
-
     1. **Seed collection**
-    `flood_fill_collect_seeds` is executed to detect potential seed
-    regions that satisfy the local misorientation and footprint criteria.
-    Each candidate seed is associated with an initial region size.
+       Grow regions from random seeds on a private copy of the mask.
+       Remove every grown region from this copy. Retain the seed and
+       size only for regions meeting ``min_grain_size``.
 
-    2. **Seed sorting**
-    Seeds are sorted by their detected region size (descending).
+    2. **Size-prioritized growth**
+       Start again on the original mask. Process the retained seeds in
+       descending order of initial size, skipping unavailable seeds.
+       Accepted regions leave the growth mask. Smaller regions leave
+       only the seed pool and can still be absorbed by later regions.
+       By default, growth ends when no supplied seed remains usable.
 
-    3. **Deterministic flood fill**
-    `flood_fill_random_seeds_3d` is called with the sorted seed list,
-    producing a stable segmentation.
-
-    This method tends to converge to an asymptotically stable segmentation
-    for a given parameter set.
+    With a symmetric footprint, exhaustive sampling, zero footprint
+    tolerance and no running-mean constraint, the retained regions are
+    connected components of the local similarity graph, up to label
+    numbering. Otherwise seed order can affect the partition.
 
     The wrapper supports both **2D and 3D datasets**:
 
@@ -90,8 +115,17 @@ def flood_fill_dfxm_two_stage(
     local_misorientation_threshold : float
         Maximum allowed local misorientation used when expanding a region.
 
+    global_threshold : float or None, default=None
+        Test neighbours against the running mean before updating it with
+        the current element. The per-channel RMS distance must be strictly
+        below this threshold. This does not bound the final region spread.
+        ``None`` or a non-positive value disables the check.
+
     footprint_tolerance : float, default=1
-        Tolerance applied when comparing values within the footprint.
+        Minimum fraction of in-mask footprint elements passing the local
+        and optional running-mean tests at a non-seed element. Visited
+        neighbours and an active centre offset count towards the total.
+        They count towards the numerator only if they pass the tests.
 
     mask : ndarray, optional
         Binary mask restricting the segmentation region.
@@ -100,20 +134,28 @@ def flood_fill_dfxm_two_stage(
         - `(H, W)` for 2D
         - `(Z, H, W)` for 3D
 
-    max_iterations : int, default=250
-        Maximum number of flood-fill iterations.
+    max_iterations : int or None, default=None
+        Maximum number of seed attempts. ``None`` runs until the seed pool
+        is empty, which is the recommended setting. A ``RuntimeWarning`` is
+        issued if a finite value stops the seeding early.
 
     min_grain_size : int, default=50
-        Minimum region size. Regions smaller than this threshold may be
-        discarded or recycled depending on `recycle_small_grains`.
+        Minimum region size. Smaller regions are not labelled; their
+        elements stay in the mask so that a later region or the subsequent
+        watershed can claim them.
 
     recycle_small_grains : bool, default=False
-        If True, pixels from small regions are returned to the pool and
-        may be reassigned to neighboring grains.
+        If True, continue with random seeds after the size-ordered seed
+        list is exhausted (passed to the C++ routine as ``fill_remaining``).
+        The name is kept for backward compatibility.
 
-    stagnation_tolerance : int, default=200
-        Maximum number of iterations without region growth before the
-        algorithm terminates.
+    stagnation_tolerance : ignored
+        Has no effect. Accepted so that existing scripts keep working.
+
+    random_seed : int or None, default=None
+        Seed for the internal random number generator. When None, the RNG is seeded from
+        std::random_device and results are non-reproducible. Set to any non-negative integer
+        for reproducible results.
 
     Returns
     -------
@@ -133,14 +175,23 @@ def flood_fill_dfxm_two_stage(
         sizes : ndarray
             Final region sizes.
 
+        diagnostics : dict
+            Check ``candidate_collection["max_iterations_reached"]`` for
+            incomplete sampling. In ``final_growth`` this flag indicates
+            that the cap prevented another eligible seed attempt.
+
     sizes_initial : ndarray
         Region sizes obtained during the seed collection stage.
 
     """
 
-    # As the c++ code is only for 3d this raises 2d into a 3d array in trough python 
+    if footprint is None:
+        raise ValueError("footprint must be provided")
+    if mask is None:
+        mask = np.ones(property_map.shape[:-1], dtype=np.uint8)
+
+    # As the c++ code is only for 3d this raises 2d into a 3d array in trough python
     if property_map.ndim == 3:
-        H, W, C = property_map.shape
         property_map_3d = property_map[None, ...]
 
         if footprint.ndim == 2:
@@ -148,7 +199,7 @@ def flood_fill_dfxm_two_stage(
         else:
             footprint_3d = footprint
 
-        mask_3d = None if mask is None else mask[None, ...].astype(np.uint8)
+        mask_3d = mask[None, ...].astype(np.uint8)
 
         is_2d = True
 
@@ -161,66 +212,137 @@ def flood_fill_dfxm_two_stage(
     else:
         raise ValueError("property_map must be 3D (H,W,C) or 4D (Z,H,W,C)")
 
+    # The C++ stage 2 (flood_fill_random_seeds_3d) mutates the mask in place,
+    # zeroing voxels as they are claimed. Defensive copy so:
+    #   (a) the caller's input mask is preserved;
+    #   (b) the function can be called repeatedly to test stability.
+    if mask_3d is not None:
+        mask_3d = np.ascontiguousarray(mask_3d.copy())
+
     # Step (1): collect seeds + sizes
+    g_thr = -1.0 if global_threshold is None else float(global_threshold)
+    rs = -1 if random_seed is None else int(random_seed)
+    requested_max_iterations = max_iterations
+    max_iterations = _resolve_max_iterations(max_iterations, mask_3d)
     seed_info = flood_fill.flood_fill_collect_seeds(
         property_map_3d,
         footprint_3d,
-        float(local_threshold),
+        float(local_misorientation_threshold),
+        g_thr,
         float(footprint_tolerance),
         mask_3d,
         int(max_iterations),
         int(min_grain_size),
+        rs,
     )
 
-    sizes_initial = seed_info["sizes"]       
-    seeds_initial = seed_info["seeds"]       
+    sizes_initial = seed_info["sizes"]
+    seeds_initial = seed_info["seeds"]
+    _warn_if_seed_pool_not_exhausted(seed_info, requested_max_iterations)
 
     if len(sizes_initial) == 0:
         print("No valid seeds found — return empty segmentation")
         seg = np.zeros(property_map_3d.shape[:3], dtype=np.int32)
         if is_2d:
             seg = seg[0]
-        return dict(segmentation=seg, means=None, sizes=None)
+        return (
+            dict(
+                segmentation=seg,
+                means=None,
+                sizes=None,
+                diagnostics={
+                    "candidate_collection": {
+                        k: seed_info[k]
+                        for k in (
+                            "iterations",
+                            "max_iterations_reached",
+                            "remaining_voxels",
+                        )
+                        if k in seed_info
+                    },
+                    "final_growth": None,
+                    "seeds_initial": seeds_initial,
+                    "seeds_sorted": seeds_initial,
+                },
+            ),
+            sizes_initial,
+        )
 
-    # Step (2): sort seeds by size (DESCENDING)
+    # Step (2): sort seeds by size ASCENDING in Python.
+    # The C++ user-seed loop consumes via back()/pop_back() (LIFO), so the
+    # last element of seeds_sorted is processed first. Ascending order in
+    # Python therefore means *largest cells are seeded first*, which is the
+    # intended priority for stable segmentation.
     order = np.argsort(sizes_initial).astype(np.int64)
     seeds_sorted = seeds_initial[order]
-    
+
     # Step (3): full segmentation with deterministic seeds
     result = flood_fill.flood_fill_random_seeds_3d(
         property_map_3d,
         footprint_3d,
-        float(local_threshold),
+        float(local_misorientation_threshold),
+        g_thr,
+        float(footprint_tolerance),
         mask_3d,
         int(max_iterations),
         int(min_grain_size),
         bool(recycle_small_grains),
-        int(stagnation_tolerance),
-        seeds_sorted,             
+        0,  # stagnation_tolerance: ignored by the C++ routine
+        seeds_sorted,
+        rs,
     )
 
-    seg  = result["segmentation"]
+    seg = result["segmentation"]
     means = result["means"]
     sizes = result["sizes"]
 
     if is_2d:
         seg = seg[0]
 
-    return dict(segmentation=seg, means=means, sizes=sizes), sizes_initial
+    diagnostics = {
+        "candidate_collection": {
+            k: seed_info[k]
+            for k in ("iterations", "max_iterations_reached", "remaining_voxels")
+            if k in seed_info
+        },
+        "final_growth": {
+            k: result[k]
+            for k in (
+                "iterations",
+                "max_iterations_reached",
+                "remaining_voxels",
+                "user_seeds_supplied",
+                "user_seeds_processed",
+                "user_seeds_skipped_claimed",
+                "user_seeds_unconsumed",
+                "small_regions_parked",
+            )
+            if k in result
+        },
+        "seeds_initial": seeds_initial,
+        "seeds_sorted": seeds_sorted,
+    }
+    return (
+        dict(segmentation=seg, means=means, sizes=sizes, diagnostics=diagnostics),
+        sizes_initial,
+    )
+
 
 def flood_fill_dfxm(
     property_map,
-    footprint = None, 
-    local_threshold = None, 
-    footprint_tolerance = 0.9,
+    footprint=None,
+    local_threshold=None,
+    global_threshold=None,
+    footprint_tolerance=0.9,
     mask=None,
-    max_iterations=250,
+    max_iterations=None,
     min_grain_size=50,
     recycle_small_grains=False,
-    stagnation_tolerance=200,
+    stagnation_tolerance=None,
+    random_seed=None,
 ):
     """
-    
+
 
     This function performs sequantial flood-fill segmentation using random seed
     initialization. It provides a unified interface supporting both
@@ -259,6 +381,11 @@ def flood_fill_dfxm(
     local_threshold : float
         Local misorientation threshold controlling region growth.
 
+    global_threshold : float or None, default=None
+        Strict upper threshold on the per-channel RMS distance of a
+        neighbour from the running mean when tested. This does not bound
+        the final region spread. ``None`` or a non-positive value disables it.
+
     footprint_tolerance : float, default=0.9
         Tolerance when evaluating neighborhood similarity.
 
@@ -269,19 +396,27 @@ def flood_fill_dfxm(
         - `(H, W)` for 2D
         - `(Z, H, W)` for 3D
 
-    max_iterations : int, default=250
-        Maximum number of flood-fill iterations.
+    max_iterations : int or None, default=None
+        Maximum number of seed attempts. ``None`` runs until the seed pool
+        is empty, which is the recommended setting. A ``RuntimeWarning`` is
+        issued if a finite value stops the seeding early.
 
     min_grain_size : int, default=50
-        Minimum region size. Regions smaller than this threshold may
-        be removed or recycled.
+        Minimum region size. Smaller regions are not labelled; their
+        elements stay in the mask so that a later region or the subsequent
+        watershed can claim them.
 
     recycle_small_grains : bool, default=False
-        If True, pixels from small grains are recycled and reassigned.
+        Has no effect in this function, which always seeds at random.
+        The name is kept for backward compatibility.
 
-    stagnation_tolerance : int, default=200
-        Maximum number of iterations without region growth before
-        termination.
+    stagnation_tolerance : ignored
+        Has no effect. Accepted so that existing scripts keep working.
+
+    random_seed : int or None, default=None
+        Seed for the internal random number generator. When None, the RNG is seeded from
+        std::random_device and results are non-reproducible. Set to any non-negative integer
+        for reproducible results.
 
     Returns
     -------
@@ -289,7 +424,7 @@ def flood_fill_dfxm(
         Dictionary containing:
 
         segmentation : ndarray
-            Label image of 
+            Label image of
 
             Shape:
             - `(H, W)` for 2D
@@ -305,14 +440,18 @@ def flood_fill_dfxm(
     # -------------------------------------------------------------
     # Detect dimensionality
     # -------------------------------------------------------------
+    if footprint is None:
+        raise ValueError("footprint must be provided")
+    if mask is None:
+        mask = np.ones(property_map.shape[:-1], dtype=np.uint8)
+
     if property_map.ndim == 3:
         # 2D input: (H,W,C)
-        H, W, C = property_map.shape
-        property_map_3d = property_map[None, ...]        # (1,H,W,C)
+        property_map_3d = property_map[None, ...]  # (1,H,W,C)
 
         # ensure footprint is 3D
         if footprint.ndim == 2:
-            footprint_3d = footprint[None, ...]          # (1,fH,fW)
+            footprint_3d = footprint[None, ...]  # (1,fH,fW)
         elif footprint.ndim == 3 and footprint.shape[0] == 1:
             footprint_3d = footprint
         else:
@@ -325,8 +464,7 @@ def flood_fill_dfxm(
             if mask.ndim != 2:
                 raise ValueError("2D mask must be shape (H,W)")
             mask_3d = mask[None, ...]
-            mask_3d = mask_3d.astype(np.uint8, copy=False)
-
+            mask_3d = mask_3d.astype(np.uint8)
 
         is_2d = True
 
@@ -334,10 +472,15 @@ def flood_fill_dfxm(
         # 3D input: (Z,H,W,C)
         property_map_3d = property_map
         footprint_3d = footprint
-        mask_3d = mask.astype(np.uint8, copy=False)
+        mask_3d = mask.astype(np.uint8)
         is_2d = False
     else:
         raise ValueError("property_map must be 3D (H,W,C) or 4D (Z,H,W,C)")
+
+    # The C++ routine consumes the mask in place (claimed voxels are zeroed);
+    # a fresh contiguous copy keeps the caller's array intact.
+    if mask_3d is not None:
+        mask_3d = np.ascontiguousarray(mask_3d.copy())
 
     # Check footprint dims
     if footprint_3d.ndim != 3:
@@ -350,17 +493,25 @@ def flood_fill_dfxm(
     # -------------------------------------------------------------
     # Call the C++ function
     # -------------------------------------------------------------
+    g_thr = -1.0 if global_threshold is None else float(global_threshold)
+    rs = -1 if random_seed is None else int(random_seed)
+    requested_max_iterations = max_iterations
+    max_iterations = _resolve_max_iterations(max_iterations, mask_3d)
     result = flood_fill.flood_fill_random_seeds_3d(
         property_map_3d,
         footprint_3d,
         float(local_threshold),
+        g_thr,
         float(footprint_tolerance),
         mask_3d,
         int(max_iterations),
         int(min_grain_size),
         bool(recycle_small_grains),
-        int(stagnation_tolerance),
+        0,  # stagnation_tolerance: ignored by the C++ routine
+        None,
+        rs,
     )
+    _warn_if_seed_pool_not_exhausted(result, requested_max_iterations)
 
     # -------------------------------------------------------------
     # Convert back to 2D if needed
@@ -375,7 +526,14 @@ def flood_fill_dfxm(
 
     return dict(segmentation=seg, means=means, sizes=sizes)
 
-def overtreshold_cell_skeletonization_2D(single_channel_input, mask, overtreshold_value=0.71, min_cell_size=10, max_cell_size=4000):
+
+def overtreshold_cell_skeletonization_2D(
+    single_channel_input,
+    mask,
+    overtreshold_value=0.71,
+    min_cell_size=10,
+    max_cell_size=4000,
+):
     """
     Segment dislocation cells from a 2-D or 3-D feature map (typically KAM).
 
@@ -421,19 +579,21 @@ def overtreshold_cell_skeletonization_2D(single_channel_input, mask, overtreshol
     """
 
     ndim = single_channel_input.ndim
-    #Check for the number of dimensions
-    if ndim !=2:
+    # Check for the number of dimensions
+    if ndim != 2:
         raise ValueError("single_channel_input must be 2D")
 
-        #the 1GMM COmponent is not smoothed yert so we might need to do that 
+        # the 1GMM COmponent is not smoothed yert so we might need to do that
 
-    overtreshold_map, _, overtreshold_map_dilation, skel = overtreshold_kam_array(single_channel_input, mask, overtreshold_value, ndim)
+    overtreshold_map, _, overtreshold_map_dilation, skel = overtreshold_kam_array(
+        single_channel_input, mask, overtreshold_value, ndim
+    )
 
-    #Run connected components with ndlabel, return that dictionary, that should be input to misorientation and cell size distribution
+    # Run connected components with ndlabel, return that dictionary, that should be input to misorientation and cell size distribution
     if not np.any(skel):
         print("No cells found")
         return None, None, None, None, None
-    
+
     labeled_array, _ = label(~skel)
 
     # count pixels per label
@@ -453,7 +613,10 @@ def overtreshold_cell_skeletonization_2D(single_channel_input, mask, overtreshol
 
     return regions, filtered_regions, labeled_array, labeled_array_filtered
 
-def overtreshold_kam_array(KAM, grain_mask, treshold=0.7, ndim=2, min_cell_size=10, max_cell_size=4000):
+
+def overtreshold_kam_array(
+    KAM, grain_mask, treshold=0.7, ndim=2, min_cell_size=10, max_cell_size=4000
+):
     """
     Threshold and skeletonize a scalar feature map (2-D or 3-D).
 
@@ -492,13 +655,12 @@ def overtreshold_kam_array(KAM, grain_mask, treshold=0.7, ndim=2, min_cell_size=
     """
     if KAM.shape != grain_mask.shape:
         raise ValueError("The images must have the same shape")
-    
+
     # Check that the mask has valid values (0 and 1)
     if not np.any(grain_mask):  # Check if mask contains any non-zero values
         return grain_mask, None, None, None
 
-    
-    treshold = (1- treshold)*100
+    treshold = (1 - treshold) * 100
     # Extract values inside the mask
     masked_values = KAM[grain_mask.astype(bool)]
 
@@ -507,7 +669,7 @@ def overtreshold_kam_array(KAM, grain_mask, treshold=0.7, ndim=2, min_cell_size=
 
     # Apply threshold: True for top 70% inside the mask
     overtreshold = (KAM >= threshold_value) & (grain_mask.astype(bool))
-    
+
     # Morphological operations
     if ndim == 3:
         se = ball(1)
@@ -516,15 +678,15 @@ def overtreshold_kam_array(KAM, grain_mask, treshold=0.7, ndim=2, min_cell_size=
 
     overtreshold_mask_erosion = binary_erosion(overtreshold, se)
     overtreshold_mask_dilation = binary_dilation(overtreshold_mask_erosion, se)
-    
+
     # Skeletonize the refined KAM mask
     if ndim == 2:
         skel_KAM = skeletonize(overtreshold_mask_dilation)
     else:
         skel_KAM = None
 
-
     return overtreshold, overtreshold_mask_erosion, overtreshold_mask_dilation, skel_KAM
+
 
 def _orientation_stats_worker(index, seg, smooth_registered_volume):
     """Worker for multiprocessing."""
@@ -532,11 +694,7 @@ def _orientation_stats_worker(index, seg, smooth_registered_volume):
     return index, out
 
 
-def get_orientation_stats(
-    seg_list,
-    smooth_registered_volume,
-    multiprocess=True
-):
+def get_orientation_stats(seg_list, smooth_registered_volume, multiprocess=True):
     """
     Compute orientation statistics for each segmentation in seg_list.
     Can run sequential or in parallel.
@@ -558,8 +716,9 @@ def get_orientation_stats(
 
     # Parallel version
     if multiprocess:
-        args = [(i, seg_list[i], smooth_registered_volume)
-                for i in range(len(seg_list))]
+        args = [
+            (i, seg_list[i], smooth_registered_volume) for i in range(len(seg_list))
+        ]
 
         with multiprocessing.Pool(processes=multiprocessing.cpu_count()) as pool:
             results = pool.starmap(_orientation_stats_worker, args)
@@ -578,10 +737,7 @@ def get_orientation_stats(
 
 
 def top_down_cell_identification_based_on_misorientation_treshold(
-    seg_list,
-    smooth_registered_volume,
-    misorientation_treshold,
-    multiprocess=True
+    seg_list, smooth_registered_volume, misorientation_treshold, multiprocess=True
 ):
     """
     Top-down identification of cells based on misorientation,
@@ -593,9 +749,7 @@ def top_down_cell_identification_based_on_misorientation_treshold(
 
     # key call: works for both modes
     out_dict = get_orientation_stats(
-        seg_list,
-        smooth_registered_volume,
-        multiprocess=multiprocess
+        seg_list, smooth_registered_volume, multiprocess=multiprocess
     )
 
     # iterate from large → small
@@ -606,7 +760,7 @@ def top_down_cell_identification_based_on_misorientation_treshold(
         for cell_label, values in stats.items():
             if values["q95"] < misorientation_treshold:
 
-                mask = (seg == cell_label)
+                mask = seg == cell_label
                 size = np.count_nonzero(mask)
                 if size == 0:
                     continue
